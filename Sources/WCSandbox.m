@@ -289,27 +289,111 @@ NSString *WCWeChatDataContainer(NSString **diagnostic) {
 
 #pragma mark - 递归查找 mmexpt
 
-/// 递归遍历的状态。微信容器可能有几十 GB、几十万条目，所以要有预算和超时。
+/// 延后扫描的大型媒体/缓存目录（主扫描未命中 mmexpt 时再兜底扫描）。
+@interface WCDeferredDir : NSObject
+@property (nonatomic, copy) NSString *path;
+@property (nonatomic, assign) int depth;
+@end
+
+@implementation WCDeferredDir
+@end
+
+/// 递归遍历的状态。微信容器可能有几十 GB、几十万条目，所以要有优先级、子树限流、总预算和超时。
 typedef struct {
-    NSMutableArray<NSString *> *exptDirs;   ///< 名为 mmexpt 的目录（真正的目标）
-    NSMutableArray<NSString *> *exptish;    ///< 名字里带 expt 的其它条目（诊断用）
-    NSMutableString *tree;                  ///< 浅层结构文本（诊断用）
-    NSUInteger treeLines;                   ///< 已写入 tree 的行数
-    NSUInteger budget;                      ///< 还能访问多少个目录项
-    NSUInteger visited;                     ///< 已访问的目录项
-    NSUInteger dirs;                        ///< 已进入的目录数
-    NSUInteger openFailed;                  ///< opendir 失败次数
-    NSUInteger depthLimited;                ///< 因深度上限而没继续下钻的目录数
-    NSTimeInterval deadline;                ///< 绝对超时点（systemUptime）
+    NSMutableArray<NSString *> *exptDirs;       ///< 名为 mmexpt 的目录（真正的目标）
+    NSMutableArray<NSString *> *exptish;        ///< 名字里带 expt 的其它条目（诊断用）
+    NSMutableArray<WCDeferredDir *> *deferred;  ///< 延后扫描的大型媒体/系统缓存目录
+    NSMutableString *tree;                      ///< 浅层结构文本（诊断用）
+    NSUInteger treeLines;                       ///< 已写入 tree 的行数
+    NSUInteger budget;                          ///< 还能访问多少个目录项
+    NSUInteger visited;                         ///< 已访问的目录项
+    NSUInteger dirs;                            ///< 已进入的目录数
+    NSUInteger openFailed;                      ///< opendir 失败次数
+    NSUInteger depthLimited;                    ///< 因深度上限而没继续下钻的目录数
+    NSUInteger subtreeCapped;                   ///< 单棵深层子树触及局部预算上限的次数
+    NSUInteger skippedHeavy;                    ///< 已命中目标后跳过的大型缓存目录数
+    NSTimeInterval deadline;                    ///< 绝对超时点（systemUptime）
+    BOOL deferHeavy;                            ///< 当前阶段是否延后大型媒体/缓存目录
     BOOL timedOut;
     BOOL budgetHit;
 } WCTreeScan;
 
-static const NSUInteger kTreeLineLimit = 400;
+static const NSUInteger kTreeLineLimit = 2000;
+static const NSUInteger kTotalBudget = 2000000;
+static const NSUInteger kSubtreeBudgetCap = 200000;
 static const int kMaxDepth = 8;
 
-static BOOL WCNameHasExpt(NSString *name) {
-    return [name rangeOfString:@"expt" options:NSCaseInsensitiveSearch].location != NSNotFound;
+static BOOL WCIsHex32(NSString *name) {
+    if (name.length != 32) return NO;
+    for (NSUInteger i = 0; i < 32; ++i) {
+        unichar c = [name characterAtIndex:i];
+        BOOL hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+        if (!hex) return NO;
+    }
+    return YES;
+}
+
+/// 聊天媒体、小程序包、全文索引及系统渲染缓存等重型目录：体量极大（常有数十万文件），
+/// 主扫描阶段先延后，避免像 Issue #12 那样在 Documents/.../Img 里耗光预算而漏掉 Library/Caches。
+static BOOL WCIsHeavyDir(NSString *name) {
+    static NSSet<NSString *> *heavy;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        heavy = [NSSet setWithArray:@[
+            @"img", @"imgv2", @"video", @"audio", @"voice", @"emoticon",
+            @"bakchatfile", @"mmappmsgdownload", @"mmappmsgupload",
+            @"filebrowse", @"fileindex", @"newchatbk", @"fts",
+            @"weapp", @"magicpkg", @"flutterupdate", @"mmlive",
+            @"mmliveextendedtemp", @"finder", @"opendata", @"appicon",
+            @"webkit", @"splashboard", @"fscacheddata",
+            @"com.apple.opengl", @"com.apple.metal",
+            @"httpstorages", @"saved application state",
+        ]];
+    });
+    return [heavy containsObject:name.lowercaseString];
+}
+
+/// 目录扫描优先级（数值越小越优先）：确保第一时间直达 Library/Caches/<MD5>/mmexpt。
+static int WCDirPriority(NSString *name, int depth) {
+    if ([name rangeOfString:@"expt" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+        return 0;
+    }
+    if (depth == 0) {
+        if ([name isEqualToString:@"Library"]) return 1;
+        if ([name isEqualToString:@"Documents"]) return 2;
+        return 3;
+    }
+    if (depth == 1) {
+        if ([name isEqualToString:@"Caches"]) return 1;
+        if ([name isEqualToString:@"WechatPrivate"] ||
+            [name isEqualToString:@"MMappedKV"] ||
+            [name isEqualToString:@"Application Support"] ||
+            WCIsHex32(name)) {
+            return 2;
+        }
+        if (WCIsHeavyDir(name)) return 9;
+        return 3;
+    }
+    if (WCIsHex32(name)) return 1;
+    if (WCIsHeavyDir(name)) return 9;
+    return 3;
+}
+
+static void WCScanTree(WCTreeScan *s, NSString *dir, int depth);
+
+/// 对 depth >= 3 的子树施加局部预算上限，防止单个未知超大目录耗尽全局预算。
+static void WCScanSubtreeWithCap(WCTreeScan *s, NSString *path, int childDepth) {
+    NSUInteger savedExtra = 0;
+    if (childDepth >= 3 && s->budget > kSubtreeBudgetCap) {
+        savedExtra = s->budget - kSubtreeBudgetCap;
+        s->budget = kSubtreeBudgetCap;
+    }
+    WCScanTree(s, path, childDepth);
+    if (savedExtra > 0) {
+        if (s->budgetHit) s->subtreeCapped++;
+        s->budget += savedExtra;
+        s->budgetHit = NO;
+    }
 }
 
 static void WCScanTree(WCTreeScan *s, NSString *dir, int depth) {
@@ -328,62 +412,118 @@ static void WCScanTree(WCTreeScan *s, NSString *dir, int depth) {
     }
     s->dirs++;
 
-    struct dirent *entry;
-    while ((entry = readdir(d)) != NULL) {
-        if (s->timedOut || s->budgetHit) break;
-        const char *raw = entry->d_name;
-        if (raw[0] == '.' && (raw[1] == '\0' || (raw[1] == '.' && raw[2] == '\0'))) continue;
+    @autoreleasepool {
+        NSMutableArray<NSString *> *foundHere = [NSMutableArray array];
+        NSMutableArray<NSString *> *childDirs = [NSMutableArray array];
+        NSMutableArray<NSString *> *leafLines = (depth <= 2) ? [NSMutableArray array] : nil;
 
-        if (s->budget == 0) { s->budgetHit = YES; break; }
-        s->budget--;
-        s->visited++;
-        if ((s->visited & 2047) == 0 &&
-            NSProcessInfo.processInfo.systemUptime > s->deadline) {
-            s->timedOut = YES;
-            break;
+        struct dirent *entry;
+        while ((entry = readdir(d)) != NULL) {
+            if (s->timedOut || s->budgetHit) break;
+            const char *raw = entry->d_name;
+            if (raw[0] == '.' && (raw[1] == '\0' || (raw[1] == '.' && raw[2] == '\0'))) continue;
+
+            if (s->budget == 0) { s->budgetHit = YES; break; }
+            s->budget--;
+            s->visited++;
+            if ((s->visited & 2047) == 0 &&
+                NSProcessInfo.processInfo.systemUptime > s->deadline) {
+                s->timedOut = YES;
+                break;
+            }
+
+            NSString *name = nil;
+            NSString *full = nil;
+
+            // d_type 在 APFS 上可用；DT_UNKNOWN 时退回 lstat。
+            BOOL isDir = NO, isLink = NO;
+            if (entry->d_type == DT_DIR) {
+                isDir = YES;
+            } else if (entry->d_type == DT_LNK) {
+                isLink = YES;
+            } else if (entry->d_type == DT_UNKNOWN) {
+                name = [NSString stringWithUTF8String:raw];
+                if (!name.length) continue;
+                full = [dir stringByAppendingPathComponent:name];
+                struct stat st;
+                if (lstat(full.fileSystemRepresentation, &st) == 0) {
+                    isDir = S_ISDIR(st.st_mode);
+                    isLink = S_ISLNK(st.st_mode);
+                }
+            }
+
+            if (isDir && strcmp(raw, "mmexpt") == 0) {
+                if (!name) name = @"mmexpt";
+                if (!full) full = [dir stringByAppendingPathComponent:name];
+                [s->exptDirs addObject:full];
+                [foundHere addObject:name];
+                continue; // 目标已找到，不再往下钻
+            }
+
+            if (strcasestr(raw, "expt") != NULL) {
+                if (!name) name = [NSString stringWithUTF8String:raw];
+                if (name.length) {
+                    if (!full) full = [dir stringByAppendingPathComponent:name];
+                    [s->exptish addObject:full];
+                    if (s->exptish.count > 200) [s->exptish removeObjectAtIndex:0];
+                }
+            }
+
+            if (isDir && !isLink) {
+                if (!name) name = [NSString stringWithUTF8String:raw];
+                if (name.length) [childDirs addObject:name];
+            } else if (leafLines && leafLines.count < kTreeLineLimit) {
+                if (!name) name = [NSString stringWithUTF8String:raw];
+                if (name.length) {
+                    [leafLines addObject:isLink ? [name stringByAppendingString:@" →"] : name];
+                }
+            }
+        }
+        closedir(d);
+
+        NSString *indent = (foundHere.count || depth <= 2)
+            ? [@"" stringByPaddingToLength:depth * 2 withString:@" " startingAtIndex:0]
+            : nil;
+
+        for (NSString *hit in foundHere) {
+            [s->tree appendFormat:@"%@★ %@  ← 实验目录\n", indent, hit];
+            s->treeLines++;
         }
 
-        NSString *name = [NSString stringWithUTF8String:raw];
-        if (!name.length) continue;
-        NSString *full = [dir stringByAppendingPathComponent:name];
-
-        // d_type 在 APFS 上可用；DT_UNKNOWN 时退回 lstat。
-        BOOL isDir = NO, isLink = NO;
-        if (entry->d_type == DT_DIR) {
-            isDir = YES;
-        } else if (entry->d_type == DT_LNK) {
-            isLink = YES;
-        } else if (entry->d_type == DT_UNKNOWN) {
-            struct stat st;
-            if (lstat(full.fileSystemRepresentation, &st) == 0) {
-                isDir = S_ISDIR(st.st_mode);
-                isLink = S_ISLNK(st.st_mode);
+        if (leafLines.count) {
+            [leafLines sortUsingSelector:@selector(compare:)];
+            for (NSString *leaf in leafLines) {
+                if (s->treeLines >= kTreeLineLimit) break;
+                [s->tree appendFormat:@"%@%@\n", indent, leaf];
+                s->treeLines++;
             }
         }
 
-        if (isDir && [name isEqualToString:@"mmexpt"]) {
-            [s->exptDirs addObject:full];
-            [s->tree appendFormat:@"%@★ %@  ← 实验目录\n",
-             [@"" stringByPaddingToLength:depth * 2 withString:@" " startingAtIndex:0], name];
-            s->treeLines++;
-            continue; // 目标已找到，不再往下钻
-        }
+        [childDirs sortUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+            int pa = WCDirPriority(a, depth);
+            int pb = WCDirPriority(b, depth);
+            if (pa != pb) return pa < pb ? NSOrderedAscending : NSOrderedDescending;
+            return [a compare:b];
+        }];
 
-        if (WCNameHasExpt(name)) {
-            [s->exptish addObject:full];
-            if (s->exptish.count > 200) [s->exptish removeObjectAtIndex:0];
-        }
+        for (NSString *childName in childDirs) {
+            if (depth <= 2 && s->treeLines < kTreeLineLimit) {
+                [s->tree appendFormat:@"%@%@/\n", indent, childName];
+                s->treeLines++;
+            }
+            if (s->timedOut || s->budgetHit) continue;
 
-        if (depth <= 2 && s->treeLines < kTreeLineLimit) {
-            [s->tree appendFormat:@"%@%@%@\n",
-             [@"" stringByPaddingToLength:depth * 2 withString:@" " startingAtIndex:0],
-             name, isDir ? @"/" : (isLink ? @" →" : @"")];
-            s->treeLines++;
+            NSString *childFull = [dir stringByAppendingPathComponent:childName];
+            if (s->deferHeavy && WCIsHeavyDir(childName)) {
+                WCDeferredDir *item = [[WCDeferredDir alloc] init];
+                item.path = childFull;
+                item.depth = depth + 1;
+                [s->deferred addObject:item];
+                continue;
+            }
+            WCScanSubtreeWithCap(s, childFull, depth + 1);
         }
-
-        if (isDir && !isLink) WCScanTree(s, full, depth + 1);
     }
-    closedir(d);
 }
 
 NSArray<NSString *> *WCExptDirectories(NSString **diagnostic) {
@@ -407,32 +547,55 @@ NSArray<NSString *> *WCExptDirectories(NSString **diagnostic) {
     WCTreeScan scan;
     scan.exptDirs = [NSMutableArray array];
     scan.exptish = [NSMutableArray array];
+    scan.deferred = [NSMutableArray array];
     scan.tree = [NSMutableString string];
     scan.treeLines = 0;
-    scan.budget = 600000;
+    scan.budget = kTotalBudget;
     scan.visited = 0;
     scan.dirs = 0;
     scan.openFailed = 0;
     scan.depthLimited = 0;
+    scan.subtreeCapped = 0;
+    scan.skippedHeavy = 0;
+    scan.deferHeavy = YES;
     scan.timedOut = NO;
     scan.budgetHit = NO;
     NSTimeInterval began = NSProcessInfo.processInfo.systemUptime;
     scan.deadline = began + 40.0;
 
+    // 第一阶段：按优先级（Library/Caches 优先）扫描全容器，暂缓进入聊天图片/视频等重型目录。
     WCScanTree(&scan, container, 0);
 
-    [log appendString:@"\n── 容器结构（深度 ≤ 2，最多 400 行）──\n"];
+    // 第二阶段：若常规目录完全未命中 mmexpt，再用剩余预算兜底扫描延后的重型目录。
+    if (scan.exptDirs.count == 0 && scan.deferred.count > 0 && !scan.timedOut && !scan.budgetHit) {
+        scan.deferHeavy = NO;
+        for (WCDeferredDir *item in scan.deferred) {
+            if (scan.timedOut || scan.budgetHit) break;
+            WCScanSubtreeWithCap(&scan, item.path, item.depth);
+        }
+    } else if (scan.exptDirs.count > 0) {
+        scan.skippedHeavy = scan.deferred.count;
+    }
+
+    [log appendFormat:@"\n── 容器结构（深度 ≤ 2，最多 %lu 行）──\n", (unsigned long)kTreeLineLimit];
     [log appendString:scan.tree];
     if (scan.treeLines >= kTreeLineLimit) [log appendString:@"…（结构输出已达上限）\n"];
 
     [log appendFormat:@"\n── 遍历统计 ──\n"
                        @"访问条目 %lu，进入目录 %lu，opendir 失败 %lu，"
-                       @"因深度上限未下钻 %lu\n用时 %.2fs%@%@\n",
+                       @"因深度上限未下钻 %lu",
      (unsigned long)scan.visited, (unsigned long)scan.dirs,
-     (unsigned long)scan.openFailed, (unsigned long)scan.depthLimited,
+     (unsigned long)scan.openFailed, (unsigned long)scan.depthLimited];
+    if (scan.skippedHeavy > 0) {
+        [log appendFormat:@"，已命中后跳过大型缓存目录 %lu", (unsigned long)scan.skippedHeavy];
+    }
+    if (scan.subtreeCapped > 0) {
+        [log appendFormat:@"，单子树超限截断 %lu", (unsigned long)scan.subtreeCapped];
+    }
+    [log appendFormat:@"\n用时 %.2fs%@%@\n",
      NSProcessInfo.processInfo.systemUptime - began,
      scan.timedOut ? @"（超时中止，结果可能不完整）" : @"",
-     scan.budgetHit ? @"（条目预算用尽，结果可能不完整）" : @""];
+     scan.budgetHit ? @"（总条目预算用尽，结果可能不完整）" : @""];
 
     if (scan.exptish.count) {
         [log appendFormat:@"\n── 名字带 expt 的条目（%lu 个，最多列 40）──\n",
@@ -453,7 +616,8 @@ NSArray<NSString *> *WCExptDirectories(NSString **diagnostic) {
         if (scan.exptish.count) {
             [log appendString:@"但存在名字带 expt 的条目（见上），实验数据可能换了目录名。\n"];
         } else {
-            [log appendString:@"也没有任何名字带 expt 的条目：微信可能还没落盘实验缓存，"
+            [log appendString:@"也没有任何名字带 expt 的条目：微信可能还没落盘实验缓存"
+                               @"（可尝试先打开一次微信进入主界面，再彻底退出后台重试），"
                                @"或该账号的实验数据在别的位置。\n"];
         }
     }
